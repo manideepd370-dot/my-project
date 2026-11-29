@@ -1,0 +1,569 @@
+# NB_Control_Tables_Setup - creates all control tables (idempotent), parents first.
+from pyspark.sql import functions as F
+from delta.tables import DeltaTable
+from datetime import datetime, timezone
+
+LAKEHOUSE = "LH_Enterprize_claims"        # must match the real lakehouse name
+CS = f"{LAKEHOUSE}.Control"
+
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CS}")
+print("Control schema ready:", CS)
+
+
+###############################################
+
+TABLES = [
+# ---------- LEVEL 0 ----------
+{"name": "status_lookup", "depends_on": [], "ddl": """
+ CREATE TABLE IF NOT EXISTS {CS}.status_lookup (
+   code_type STRING COMMENT 'STATUS / DECISION / BATCH_STATUS',
+   code STRING, description STRING, is_terminal BOOLEAN, is_active BOOLEAN, created_at TIMESTAMP
+ ) USING DELTA COMMENT 'Reference codes used by control tables'"""},
+
+{"name": "batch_run_control", "depends_on": [], "ddl": """
+ CREATE TABLE IF NOT EXISTS {CS}.batch_run_control (
+   batch_id STRING, notebook_name STRING, trigger_type STRING,
+   started_at TIMESTAMP, ended_at TIMESTAMP,
+   status STRING COMMENT 'RUNNING / SUCCESS / PARTIAL / FAILED',
+   clients_processed INT, files_seen INT, files_loaded INT, files_skipped INT, files_failed INT,
+   error_message STRING, run_by STRING
+ ) USING DELTA COMMENT 'One row per batch run'"""},
+
+{"name": "client_config", "depends_on": [], "ddl": """
+ CREATE TABLE IF NOT EXISTS {CS}.client_config (
+   client_code STRING, client_folder STRING COMMENT 'Folder name under Landing_zone',
+   client_name STRING, bronze_table_name STRING, file_delimiter STRING, has_header BOOLEAN,
+   file_extensions STRING COMMENT 'comma list e.g. .txt,.csv',
+   file_name_pattern STRING COMMENT 'optional fnmatch pattern e.g. *Claims*.txt',
+   encoding STRING, is_active BOOLEAN,
+   version_no INT, effective_from TIMESTAMP, effective_to TIMESTAMP COMMENT '9999-12-31 = current',
+   is_current BOOLEAN, change_reason STRING, created_by STRING, created_at TIMESTAMP
+ ) USING DELTA COMMENT 'Client master, effective-dated and versioned'"""},
+
+# ---------- LEVEL 1 ----------
+{"name": "schema_registry", "depends_on": ["client_config"], "ddl": """
+ CREATE TABLE IF NOT EXISTS {CS}.schema_registry (
+   client_code STRING, bronze_table STRING, schema_version INT,
+   column_name STRING, source_header STRING, ordinal_position INT, data_type STRING,
+   effective_from TIMESTAMP, effective_to TIMESTAMP, is_current BOOLEAN,
+   change_reason STRING, created_by STRING, created_at TIMESTAMP
+ ) USING DELTA COMMENT 'Column-level schema versions per client table'"""},
+
+{"name": "watermark_control", "depends_on": ["client_config", "batch_run_control"], "ddl": """
+ CREATE TABLE IF NOT EXISTS {CS}.watermark_control (
+   client_code STRING, layer STRING COMMENT 'LANDING_TO_BRONZE / BRONZE_TO_SILVER',
+   target_table STRING, last_file_modified_time BIGINT, last_file_version INT,
+   last_ingestion_ts TIMESTAMP, last_batch_id STRING, last_success_batch_id STRING,
+   last_run_status STRING, updated_at TIMESTAMP
+ ) USING DELTA COMMENT 'High-water mark per client and layer'"""},
+
+{"name": "file_processing_control", "depends_on": ["batch_run_control", "client_config", "status_lookup"], "ddl": """
+ CREATE TABLE IF NOT EXISTS {CS}.file_processing_control (
+   file_id STRING, client_code STRING, client_folder STRING,
+   source_path STRING COMMENT 'Full landing path (history key)',
+   file_name STRING, file_size BIGINT, sha256 STRING,
+   file_version INT COMMENT 'Keep INT',
+   status STRING COMMENT 'SUCCESS / FAILED / SKIPPED',
+   batch_id STRING, target_table STRING, row_count BIGINT, processed_at TIMESTAMP, error_message STRING,
+   decision STRING COMMENT 'NEW / NEW_VERSION / SKIP_SAME_CONTENT / RETRY_FAILED / RELOAD_MISSING_TABLE',
+   file_modified_time BIGINT, client_config_version INT, schema_version INT,
+   archive_path STRING COMMENT 'Where the file was archived after load',
+   archived_at TIMESTAMP
+ ) USING DELTA COMMENT 'File-level ledger: idempotency and versioning'"""},
+
+# ---------- LEVEL 2 ----------
+{"name": "file_exception_log", "depends_on": ["batch_run_control", "client_config"], "ddl": """
+ CREATE TABLE IF NOT EXISTS {CS}.file_exception_log (
+   exception_id STRING, batch_id STRING, client_code STRING, client_folder STRING,
+   source_path STRING, moved_to_path STRING, file_name STRING, file_ext STRING,
+   reason STRING COMMENT 'EXCEL / UNSUPPORTED_EXTENSION / NOT_MATCHING_CLIENT_CONFIG',
+   logged_at TIMESTAMP
+ ) USING DELTA COMMENT 'Files moved to Exceptions or not ingested'"""},
+
+{"name": "error_log", "depends_on": ["file_processing_control", "batch_run_control"], "ddl": """
+ CREATE TABLE IF NOT EXISTS {CS}.error_log (
+   error_id STRING, file_id STRING, batch_id STRING, client_code STRING,
+   stage STRING COMMENT 'HASH / DECIDE / READ / WRITE / POST_LOAD / CLIENT',
+   error_type STRING, error_message STRING, stack_trace STRING, logged_at TIMESTAMP
+ ) USING DELTA COMMENT 'Detailed error records'"""},
+
+{"name": "reconciliation_log", "depends_on": ["file_processing_control"], "ddl": """
+ CREATE TABLE IF NOT EXISTS {CS}.reconciliation_log (
+   recon_id STRING, file_id STRING, batch_id STRING, client_code STRING, target_table STRING,
+   source_row_count BIGINT, bronze_row_count BIGINT, difference BIGINT,
+   recon_status STRING COMMENT 'MATCH / MISMATCH', checked_at TIMESTAMP
+ ) USING DELTA COMMENT 'Source vs bronze row count check'"""},
+]
+
+############################################
+
+
+import re
+
+def table_exists(name: str) -> bool:
+    try:
+        spark.sql(f"DESCRIBE TABLE {CS}.{name}")
+        return True
+    except Exception:
+        return False
+
+
+def order_by_dependency(tables):
+    by_name = {t["name"]: t for t in tables}
+    ordered, done, visiting = [], set(), set()
+
+    def visit(n):
+        if n in done:
+            return
+        if n in visiting:
+            raise ValueError(f"Circular dependency at: {n}")
+        if n not in by_name:
+            raise ValueError(f"Dependency '{n}' not defined in TABLES")
+        visiting.add(n)
+        for d in by_name[n]["depends_on"]:
+            visit(d)
+        visiting.remove(n)
+        done.add(n)
+        ordered.append(by_name[n])
+
+    for t in tables:
+        visit(t["name"])
+    return ordered
+
+
+def strip_comments(ddl: str) -> str:
+    """Remove COMMENT '...' clauses (column-level and table-level)."""
+    return re.sub(r"\s+COMMENT\s+'[^']*'", "", ddl)
+
+
+ordered_tables = order_by_dependency(TABLES)
+print("Creation order:")
+for i, t in enumerate(ordered_tables, 1):
+    print(f"  {i}. {t['name']}  (depends on: {t['depends_on'] or '-'})")
+
+print()
+for t in ordered_tables:
+    d = t["ddl"].strip()
+    assert d.count("(") == d.count(")") and "USING DELTA" in d, f"DDL for {t['name']} looks incomplete:\n{d}"
+
+    existed = table_exists(t["name"])
+    ddl = t["ddl"].format(CS=CS)
+    note = ""
+    try:
+        spark.sql(ddl)
+    except Exception as e1:
+        print(f"\n!! DDL failed for {t['name']}:\n{str(e1)[:1500]}")
+        print("   Retrying without COMMENT clauses...")
+        try:
+            spark.sql(strip_comments(ddl))
+            note = "  (created WITHOUT comments)"
+        except Exception as e2:
+            print(f"\n!! Retry also failed for {t['name']}:\n{str(e2)[:1500]}")
+            print("\n--- DDL that failed ---\n" + ddl)
+            raise
+    print(f"{'EXISTS ' if existed else 'CREATED'}  {CS}.{t['name']}{note}")
+
+
+#####################################################
+
+
+seed = [
+    ("STATUS",       "SUCCESS",              "File loaded to bronze",                   True),
+    ("STATUS",       "FAILED",               "File failed; retried on next run",        False),
+    ("STATUS",       "SKIPPED",              "Same content already loaded",             True),
+    ("DECISION",     "NEW",                  "First load of this file path",            False),
+    ("DECISION",     "NEW_VERSION",          "Same path, changed content",              False),
+    ("DECISION",     "SKIP_SAME_CONTENT",    "Same path, same hash, table exists",      True),
+    ("DECISION",     "RETRY_FAILED",         "Previous attempt failed, same content",   False),
+    ("DECISION",     "RELOAD_MISSING_TABLE", "Marked SUCCESS but bronze table missing", False),
+    ("BATCH_STATUS", "RUNNING",              "Batch in progress",                       False),
+    ("BATCH_STATUS", "SUCCESS",              "All files OK",                            True),
+    ("BATCH_STATUS", "PARTIAL",              "Some files failed",                       True),
+    ("BATCH_STATUS", "FAILED",               "Batch failed",                            True),
+]
+spark.createDataFrame(
+    seed, "code_type string, code string, description string, is_terminal boolean"
+).createOrReplaceTempView("seed_status")
+
+spark.sql(f"""
+MERGE INTO {CS}.status_lookup t USING seed_status s
+  ON t.code_type = s.code_type AND t.code = s.code
+WHEN NOT MATCHED THEN INSERT (code_type, code, description, is_terminal, is_active, created_at)
+  VALUES (s.code_type, s.code, s.description, s.is_terminal, true, current_timestamp())
+""")
+display(spark.table(f"{CS}.status_lookup").orderBy("code_type", "code"))
+
+
+
+OPEN_END = "9999-12-31 00:00:00"
+CLIENT_CFG = f"{CS}.client_config"
+EDITABLE = {"client_name", "bronze_table_name", "file_delimiter", "has_header",
+            "file_extensions", "file_name_pattern", "encoding", "is_active"}
+
+
+def set_client_config(client_folder: str, change_reason: str, **changes):
+    """Close the current version and insert version_no + 1 with the changes."""
+    bad = set(changes) - EDITABLE
+    if bad:
+        raise ValueError(f"Not editable: {bad}. Allowed: {sorted(EDITABLE)}")
+
+    cur = (spark.table(CLIENT_CFG)
+           .filter((F.col("client_folder") == client_folder) & (F.col("is_current") == True))
+           .limit(1).collect())
+    if not cur:
+        raise ValueError(f"No current config for '{client_folder}'. Run the load notebook once "
+                         "(it auto-registers new clients) and then call this again.")
+    old = cur[0].asDict()
+
+    (DeltaTable.forName(spark, CLIENT_CFG).update(
+        condition=f"client_folder = '{client_folder}' AND is_current = true",
+        set={"is_current": F.lit(False), "effective_to": F.current_timestamp()}))
+
+    now = datetime.now(timezone.utc)
+    new = {**old, **changes, "version_no": (old["version_no"] or 0) + 1,
+           "effective_from": now, "effective_to": None, "is_current": True,
+           "change_reason": change_reason, "created_at": now}
+    schema = spark.table(CLIENT_CFG).schema
+    df = (spark.createDataFrame([tuple(new.get(f.name) for f in schema.fields)], schema)
+          .withColumn("effective_to", F.to_timestamp(F.lit(OPEN_END))))
+    df.write.format("delta").mode("append").saveAsTable(CLIENT_CFG)
+    print(f"{client_folder}: now version {new['version_no']}")
+
+# Examples:
+# set_client_config("Drexi_Amps_Client", "Use comma delimiter", file_delimiter=",")
+# set_client_config("CBG_Claims", "Custom table name", bronze_table_name="tbl_cbg_claims_rawdata")
+# set_client_config("CBG_Claims", "Pause client", is_active=False)
+
+
+
+################################################
+
+
+# ===== PHASE 1: helpers + new tables =====
+import uuid
+
+SPEC_V1 = "V1_LEGACY"
+
+def cols_of(table):          # lower-cased column names of an existing table
+    return [c.lower() for c in spark.table(table).columns]
+
+def add_columns(table, new_cols: dict):
+    """ALTER TABLE ADD COLUMNS only for columns that don't exist yet."""
+    have = set(cols_of(table))
+    todo = {c: t for c, t in new_cols.items() if c.lower() not in have}
+    if todo:
+        spark.sql(f"ALTER TABLE {table} ADD COLUMNS ({', '.join(f'{c} {t}' for c, t in todo.items())})")
+    print(f"{table}: added {list(todo) or 'nothing (already present)'}")
+
+def insert_missing(df, target, keys, only_current=False):
+    """MERGE insert-only on `keys` (null-safe). Re-runs never duplicate rows."""
+    df.createOrReplaceTempView("_src")
+    cond = " AND ".join(f"t.{k} <=> s.{k}" for k in keys)
+    if only_current:
+        cond += " AND t.is_current = true"
+    cols = df.columns
+    spark.sql(f"""MERGE INTO {target} t USING _src s ON {cond}
+                  WHEN NOT MATCHED THEN INSERT ({', '.join(cols)})
+                  VALUES ({', '.join('s.' + c for c in cols)})""")
+
+PHASE1_TABLES = {
+"column_mapping_config": """
+ CREATE TABLE IF NOT EXISTS {CS}.column_mapping_config (
+   client_code STRING, spec_version STRING,
+   source_header STRING, source_column_name STRING,
+   target_column STRING, target_data_type STRING,
+   transform_rule STRING, transform_param STRING,
+   is_required BOOLEAN, ordinal_position INT,
+   effective_from TIMESTAMP, effective_to TIMESTAMP COMMENT '9999-12-31 = current',
+   is_current BOOLEAN, is_active BOOLEAN
+ ) USING DELTA COMMENT 'Source header to target column mapping per client and spec version'""",
+
+"file_ingestion_config": """
+ CREATE TABLE IF NOT EXISTS {CS}.file_ingestion_config (
+   ingestion_config_id STRING, client_code STRING,
+   file_name_pattern STRING, file_type STRING,
+   delimiter STRING, quote_char STRING, escape_char STRING,
+   has_header BOOLEAN, skip_rows INT, trailer_rows INT,
+   encoding STRING, null_marker STRING,
+   parse_mode STRING COMMENT 'PERMISSIVE / DROPMALFORMED / FAILFAST',
+   expected_column_count INT,
+   effective_from TIMESTAMP, effective_to TIMESTAMP COMMENT '9999-12-31 = current',
+   is_current BOOLEAN
+ ) USING DELTA COMMENT 'How to parse each client file, effective-dated'""",
+}
+
+for name, ddl in PHASE1_TABLES.items():
+    full = ddl.format(CS=CS)
+    print(f"--- {name} ---")
+    print("CS =", CS)
+    try:
+        spark.sql(full)
+        print("CREATED/EXISTS", name)
+    except Exception as e:
+        print("FIRST ATTEMPT FAILED:\n", str(e)[:3000])
+        try:
+            spark.sql(strip_comments(full))
+            print("CREATED without comments", name)
+        except Exception as e2:
+            print("RETRY FAILED:\n", str(e2)[:3000])
+            print("SQL:\n", full)
+            raise
+
+
+############################################
+
+
+print(CS)
+spark.sql("SHOW SCHEMAS").show(truncate=False)
+spark.sql(f"SHOW TABLES IN {CS}").show(truncate=False)
+
+
+#####################################
+
+
+# ===== PHASE 1: ALTERs (idempotent) =====
+ALTERS = {
+ "client_config": {"client_config_id": "STRING", "ascella_client_id": "STRING", "spec_version": "STRING",
+                   "landing_path": "STRING", "archive_path": "STRING", "quarantine_path": "STRING"},
+ "batch_run_control":       {"pipeline_run_id": "STRING", "stage": "STRING"},
+ "file_processing_control": {"spec_version": "STRING", "pipeline_run_id": "STRING", "source_row_count": "BIGINT"},
+ "file_exception_log":      {"file_id": "STRING"},
+ "error_log":               {"source_row_number": "BIGINT", "record_key": "STRING", "severity": "STRING"},
+ "reconciliation_log":      {"stage": "STRING", "silver_row_count": "BIGINT", "quarantine_row_count": "BIGINT"},
+}
+for tbl, newcols in ALTERS.items():
+    add_columns(f"{CS}.{tbl}", newcols)
+
+# let set_client_config() version the new client_config fields too
+EDITABLE |= {"spec_version", "ascella_client_id", "landing_path", "archive_path", "quarantine_path"}
+
+
+###########################################################
+
+
+# ===== PHASE 1: status_lookup seed (insert-only) =====
+seed2 = [
+ ("STATUS", "SUCCESS",             "File loaded successfully",                          True),
+ ("STATUS", "IN_PROGRESS",         "File load in progress",                             False),
+ ("STATUS", "FAILED",              "File failed; retried on next run",                  False),
+ ("STATUS", "SKIPPED_DUPLICATE",   "Same path and same content already loaded",         True),
+ ("STATUS", "SKIPPED_IDENTICAL",   "Identical content to a prior version",              True),
+ ("STATUS", "NEW_VERSION",         "Same path, changed content; loaded as new version", False),
+ ("STATUS", "EXCEPTION_EXCEL",     "Excel file moved to exceptions",                    True),
+ ("STATUS", "QUARANTINED_CORRUPT", "Corrupt file moved to quarantine",                  True),
+]
+spark.createDataFrame(seed2, "code_type string, code string, description string, is_terminal boolean") \
+     .createOrReplaceTempView("seed_status2")
+spark.sql(f"""
+MERGE INTO {CS}.status_lookup t USING seed_status2 s
+  ON t.code_type = s.code_type AND t.code = s.code
+WHEN NOT MATCHED THEN INSERT (code_type, code, description, is_terminal, is_active, created_at)
+  VALUES (s.code_type, s.code, s.description, s.is_terminal, true, current_timestamp())
+""")
+display(spark.table(f"{CS}.status_lookup").orderBy("code_type", "code"))
+
+
+#########################################################
+
+
+def detect_profile(folder_path):
+    prof = dict(file_name=None, ext=None, delimiter=",", has_header=True,
+                encoding="UTF-8", expected_column_count=None, detected=False)
+    try:
+        entries = notebookutils.fs.ls(folder_path)
+    except Exception as e:
+        print(f"  ! cannot list {folder_path}: {str(e)[:150]}"); return prof
+    files = sorted([f for f in entries
+                    if not f.isDir and f.name.lower().endswith(SUPPORTED_EXT)], key=lambda f: f.name)
+    if not files:
+        print(f"  ! no supported files in {folder_path}; using defaults"); return prof
+    f = files[0]
+    try:
+        text = notebookutils.fs.head(f.path, 16384)
+    except Exception:
+        try:
+            text = "\n".join(r.value for r in spark.read.text(f.path).limit(5).collect())
+        except Exception as e2:
+            print(f"  ! cannot read {f.path}: {str(e2)[:200]}"); return prof
+    if "\ufffd" in text:
+        prof["encoding"] = "ISO-8859-1"
+    text = text.lstrip("\ufeff")
+    line = next((l for l in text.splitlines() if l.strip()), "")
+    counts = {d: line.count(d) for d in ["|", "\t", ",", ";"]}
+    delim = max(counts, key=counts.get)
+    prof["delimiter"] = delim if counts[delim] > 0 else ","
+    fields = line.split(prof["delimiter"])
+    prof["has_header"] = not any(re.fullmatch(r"-?\d+(\.\d+)?", x.strip()) for x in fields)
+    prof.update(expected_column_count=len(fields), file_name=f.name,
+                ext=f.name[f.name.rfind("."):].lower(), detected=True)
+    return prof
+
+
+
+# ===== FIX: make sure DREXI_AMPS has a current row in client_config =====
+TARGET_CODE   = "DREXI_AMPS"
+TARGET_FOLDER = "Drexi_Amps_Client"      # set to the real folder name if Step 1 shows a different one
+RENAME_IN_OTHER_TABLES = False           # True = also rewrite old client_code in other control tables
+
+found = (spark.table(CLIENT_CFG)
+         .filter((F.col("client_folder") == TARGET_FOLDER) |
+                 (F.col("client_code") == TARGET_CODE) |
+                 F.lower("client_folder").like("%drexi%") |
+                 F.lower("client_code").like("%drexi%"))
+         .select("client_code", "client_folder").distinct().collect())
+print("Matching rows:", [(r.client_code, r.client_folder) for r in found])
+
+if found:
+    folder   = found[0].client_folder
+    old_code = found[0].client_code
+    if old_code != TARGET_CODE:
+        spark.sql(f"UPDATE {CLIENT_CFG} SET client_code = '{TARGET_CODE}' WHERE client_folder = '{folder}'")
+        print(f"client_config: client_code '{old_code}' -> '{TARGET_CODE}' for folder '{folder}'")
+        if RENAME_IN_OTHER_TABLES:
+            for t in ["file_processing_control", "watermark_control", "file_exception_log",
+                      "error_log", "reconciliation_log", "schema_registry"]:
+                spark.sql(f"UPDATE {CS}.{t} SET client_code = '{TARGET_CODE}' WHERE client_code = '{old_code}'")
+                print(f"  {t}: updated")
+    # make sure exactly one current row exists
+    cur = spark.table(CLIENT_CFG).filter(f"client_code = '{TARGET_CODE}' AND is_current = true").count()
+    print("current rows for", TARGET_CODE, "=", cur)
+    if cur == 0:
+        # latest version becomes current again
+        spark.sql(f"""
+          UPDATE {CLIENT_CFG} SET is_current = true, effective_to = to_timestamp('{OPEN_END}')
+          WHERE client_code = '{TARGET_CODE}'
+            AND version_no = (SELECT max(version_no) FROM {CLIENT_CFG} WHERE client_code = '{TARGET_CODE}')""")
+    # backfill the Phase 1 columns if still empty
+    spark.sql(f"""
+      UPDATE {CLIENT_CFG} SET
+        client_config_id = coalesce(client_config_id, '{uuid.uuid4()}'),
+        spec_version     = coalesce(spec_version, '{SPEC_V1}'),
+        landing_path     = coalesce(landing_path,    'Files/Landing_zone/{folder}'),
+        archive_path     = coalesce(archive_path,    'Files/Archive/{folder}'),
+        quarantine_path  = coalesce(quarantine_path, 'Files/Exceptions/{folder}')
+      WHERE client_code = '{TARGET_CODE}'""")
+else:
+    print("No Drexi row found. Check the folder name, then re-run Cell 9 (the client_config seed).")
+
+display(spark.table(CLIENT_CFG).select("client_code", "client_folder", "is_current", "version_no",
+                                       "spec_version", "client_config_id"))
+
+
+
+##########################################################
+
+
+# ===== PHASE 1: file_ingestion_config seed =====
+FIC = f"{CS}.file_ingestion_config"
+rows = []
+for c in CLIENTS:
+    p = c["profile"]
+    rows.append((str(uuid.uuid4()), c["client_code"],
+                 f"*{p['ext']}" if p["ext"] else "*",       # file_name_pattern: tighten later, e.g. *Claims*.txt
+                 "DELIMITED", p["delimiter"], '"', "\\",     # quote_char, escape_char
+                 p["has_header"], 0, 0,                      # skip_rows, trailer_rows
+                 p["encoding"], "",                          # null_marker
+                 "PERMISSIVE",                               # parse_mode
+                 p["expected_column_count"], now, None, True))
+schema = ("ingestion_config_id string, client_code string, file_name_pattern string, file_type string, "
+          "delimiter string, quote_char string, escape_char string, has_header boolean, skip_rows int, "
+          "trailer_rows int, encoding string, null_marker string, parse_mode string, "
+          "expected_column_count int, effective_from timestamp, effective_to timestamp, is_current boolean")
+df = (spark.createDataFrame(rows, schema)
+           .withColumn("effective_to", F.to_timestamp(F.lit(OPEN_END))))
+insert_missing(df, FIC, ["client_code"], only_current=True)
+display(spark.table(FIC))
+
+
+############################################################
+
+
+
+# ===== PHASE 1: column_mapping_config seed =====
+CMC = f"{CS}.column_mapping_config"
+
+def to_col_name(h):                       # source header -> safe bronze column name
+    return re.sub(r"_+", "_", re.sub(r"[^0-9a-zA-Z]+", "_", h.strip())).strip("_").lower()
+
+# (source_header, target_column, target_data_type, transform_rule, transform_param, is_required)
+# PASTE THE REST OF THE DRAFT MAPPING HERE, per client.
+PAYMENT = ("paymentAmount", "payment_amount", "TBD", None, None, False)   # type not decided yet
+DRAFT_MAPPING = {
+  "CBG":        [PAYMENT],
+  "DREXI_AMPS": [PAYMENT],
+}
+
+rows = []
+for client, items in DRAFT_MAPPING.items():
+    for i, (hdr, tgt, dtype, rule, param, req) in enumerate(items, 1):
+        rows.append((client, SPEC_V1, hdr, to_col_name(hdr), tgt, dtype, rule, param, req, i,
+                     now, None, True,
+                     dtype != "TBD"))      # TBD type => is_active = false (0)
+schema = ("client_code string, spec_version string, source_header string, source_column_name string, "
+          "target_column string, target_data_type string, transform_rule string, transform_param string, "
+          "is_required boolean, ordinal_position int, effective_from timestamp, effective_to timestamp, "
+          "is_current boolean, is_active boolean")
+df = (spark.createDataFrame(rows, schema)
+           .withColumn("effective_to", F.to_timestamp(F.lit(OPEN_END))))
+insert_missing(df, CMC, ["client_code", "spec_version", "source_header"], only_current=True)
+display(spark.table(CMC).orderBy("client_code", "ordinal_position"))
+
+
+###############################################
+
+
+# ===== PHASE 1: acceptance check =====
+exp_cols = {**ALTERS,
+  "column_mapping_config": {c: "" for c in
+     "client_code spec_version source_header source_column_name target_column target_data_type "
+     "transform_rule transform_param is_required ordinal_position effective_from effective_to "
+     "is_current is_active".split()},
+  "file_ingestion_config": {c: "" for c in
+     "ingestion_config_id client_code file_name_pattern file_type delimiter quote_char escape_char "
+     "has_header skip_rows trailer_rows encoding null_marker parse_mode expected_column_count "
+     "effective_from effective_to is_current".split()}}
+for tbl, cols in exp_cols.items():
+    missing = set(map(str.lower, cols)) - set(cols_of(f"{CS}.{tbl}"))
+    assert not missing, f"{tbl} missing columns: {missing}"
+
+codes = {r.code for r in spark.table(f"{CS}.status_lookup").filter("code_type='STATUS'").collect()}
+need = {"SUCCESS", "IN_PROGRESS", "FAILED", "SKIPPED_DUPLICATE", "SKIPPED_IDENTICAL",
+        "NEW_VERSION", "EXCEPTION_EXCEL", "QUARANTINED_CORRUPT"}
+assert need <= codes, f"status_lookup missing: {need - codes}"
+
+for tbl in ["client_config", "file_ingestion_config", "column_mapping_config"]:
+    g = (spark.table(f"{CS}.{tbl}").filter("is_current = true")
+              .filter(F.col("client_code").isin("CBG", "DREXI_AMPS"))
+              .groupBy("client_code").count())
+    got = {r.client_code: r["count"] for r in g.collect()}
+    assert set(got) == {"CBG", "DREXI_AMPS"}, f"{tbl}: expected both clients, got {got}"
+    print(tbl, got)
+
+assert spark.table(CLIENT_CFG).filter("is_current AND spec_version <> 'V1_LEGACY'").count() == 0
+pay = spark.table(CMC).filter("source_header='paymentAmount' AND is_current")
+assert pay.filter("target_data_type='TBD' AND is_active = false").count() == 2
+
+display(spark.table(CLIENT_CFG).filter("is_current").select(
+    "client_config_id", "client_code", "client_folder", "spec_version",
+    "landing_path", "archive_path", "quarantine_path"))
+display(spark.table(FIC).filter("is_current"))
+display(spark.table(CMC).orderBy("client_code", "ordinal_position"))
+print("Phase 1 checks passed")
+
+
+
+###################################################
+
+display(spark.table(CLIENT_CFG)
+        .select("client_code", "client_folder", "client_name", "bronze_table_name",
+                "is_current", "version_no", "client_config_id", "spec_version", "landing_path")
+        .orderBy("client_folder", "version_no"))
+
+
+###########################################################
+
+all_names = [t["name"] for t in ordered_tables] + list(PHASE1_TABLES)
+for n in all_names:
+    cols = spark.table(f"{CS}.{n}").columns
+    print(f"\n{n}  ({len(cols)} columns)\n   ", ", ".join(cols))
+spark.sql(f"SHOW TABLES IN {CS}").show(truncate=False)
