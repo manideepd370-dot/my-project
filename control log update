@@ -532,6 +532,17 @@ notebookutils.notebook.exit(
     json.dumps(result, default=str)
 )
 
+#########################
+
+batch_id = ""
+pipeline_run_id = ""
+client_name = ""
+dataset_name = ""
+file_name = ""
+
+processing_stage = ""
+processing_status = ""
+error_message = ""
 
 
 
