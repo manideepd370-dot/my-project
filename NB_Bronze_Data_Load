@@ -1,0 +1,825 @@
+# %% # Parameters
+# Optional pipeline parameters; mark this cell as parameter cell in Fabric.
+pipeline_run_id = ""
+client_folder_filter = ""
+file_path_filter = ""
+batch_id = ""
+
+###################################
+# NB_Landing_To_Bronze - landing files -> one bronze table per client (all business columns STRING)
+# After a successful load, each file is moved to Files/Archive/<client>/<yyyymmdd>/
+
+from pyspark.sql import functions as F
+from pyspark.sql.types import StructType, StructField, StringType, LongType
+from delta.tables import DeltaTable
+from datetime import datetime, timezone
+import os, uuid, fnmatch, traceback
+import csv
+import io
+import json
+from collections import Counter
+
+LAKEHOUSE = "LH_EnterPrize_Claims_2"          # must match the real lakehouse name
+
+# Relative paths need a default lakehouse attached. Otherwise use abfss:// paths.
+LANDING_ROOT    = "Files/Landing_zone"
+EXCEPTIONS_ROOT = "Files/Exceptions"
+ARCHIVE_ROOT    = "Files/Archive"             # must NOT be inside LANDING_ROOT
+ARCHIVE_ENABLED = True
+
+BRONZE_SCHEMA = f"{LAKEHOUSE}.bronze"
+CS = f"{LAKEHOUSE}.Control"
+
+T_FILE_CONTROL = f"{CS}.file_processing_control"
+T_BATCH        = f"{CS}.batch_run_control"
+T_CLIENT       = f"{CS}.client_config"
+T_WATERMARK    = f"{CS}.watermark_control"
+T_SCHEMA_REG   = f"{CS}.schema_registry"
+T_EXCEPTION    = f"{CS}.file_exception_log"
+T_ERROR        = f"{CS}.error_log"
+T_RECON        = f"{CS}.reconciliation_log"
+REQUIRED_CONTROL_TABLES = [T_FILE_CONTROL, T_BATCH, T_CLIENT, T_WATERMARK,
+                           T_SCHEMA_REG, T_EXCEPTION, T_ERROR, T_RECON]
+
+T_INGEST = f"{CS}.file_ingestion_config"
+REQUIRED_CONTROL_TABLES.append(T_INGEST)
+REQUIRE_SPEC = False
+SPEC_ALLOW_EXTRA_COLUMNS = False
+SPEC_ENFORCE_COLUMN_ORDER = False
+MAX_FILE_BYTES = 128 * 1024 * 1024
+EXCEPTION_REASONS = {"EXCEL", "UNSUPPORTED_EXTENSION", "NOT_MATCHING_CLIENT_CONFIG", "SPEC_MISSING", "SPEC_MISMATCH", "PARSE_FAILED"}
+spark.conf.set("spark.databricks.delta.schema.autoMerge.enabled", "false")
+
+LAYER = "LANDING_TO_BRONZE"
+OPEN_END = "9999-12-31 00:00:00"
+
+# Default bronze table name rule (used when a client is auto-registered)
+TABLE_PREFIX = "tbl_"
+TABLE_SUFFIX = "_claims_rawdata"
+
+# Defaults used ONLY when auto-registering a new client into client_config
+INGEST_EXTENSIONS = {".csv", ".txt", ".dat", ".tsv", ".psv", ".pipe", ".out", ".log"}
+EXCEL_EXTENSIONS = {".xlsx", ".xls", ".xlsm", ".xlsb"}    # never ingested; moved to Exceptions
+DEFAULT_DELIMITER = "|"
+DEFAULT_HEADER = True
+EXTENSION_DELIMITER_HINTS = {
+    ".csv": ",", ".tsv": "\t", ".txt": "|", ".dat": "|",
+    ".psv": "|", ".pipe": "|", ".out": "|", ".log": "|",
+}
+
+INVALID_COL_CHARS = " ,;{}()\n\t=`\r"
+
+if not batch_id or not batch_id.strip():
+    raise ValueError(
+        "batch_id must be supplied by NB_Initialize_Batch"
+    )
+
+BATCH_ID = batch_id.strip()
+
+PIPELINE_RUN_ID = pipeline_run_id
+
+print(f"Batch ID: {BATCH_ID}")
+print(f"Pipeline Run ID: {PIPELINE_RUN_ID}")
+##################################################################################
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def get_extension(path: str) -> str:
+    return os.path.splitext(path)[1].lower() if path else ""
+
+
+def sanitize_name(name: str) -> str:
+    if name is None:
+        return name
+    new_c = name.lower()
+    for ch in INVALID_COL_CHARS:
+        new_c = new_c.replace(ch, "_")
+    return "_".join([p for p in new_c.split("_") if p])
+
+
+def sanitize_columns(df):
+    """Clean headers right after read. Returns (df, {clean_name: original_header})."""
+    new_cols, seen, mapping = [], {}, {}
+    for i, c in enumerate(df.columns):
+        raw = (c or "").replace("\ufeff", "").replace("\r", "").strip()
+        n = sanitize_name(raw) if raw else ""
+        n = n or f"col_{i}"
+        if n in seen:
+            seen[n] += 1
+            n = f"{n}_{seen[n]}"
+        else:
+            seen[n] = 0
+        new_cols.append(n)
+        mapping[n] = raw
+    return df.toDF(*new_cols), mapping
+
+
+def build_bronze_table_name(client_folder: str) -> str:
+    """CBG_Claims -> tbl_cbg_claims_rawdata ; Drexi_AMPS -> tbl_drexi_amps_claims_rawdata"""
+    base = sanitize_name(client_folder)
+    if base.endswith("_claims"):
+        base = base[:- len("_claims")]
+    return f"{TABLE_PREFIX}{base}{TABLE_SUFFIX}"
+
+
+def table_exists(name: str) -> bool:
+    try:
+        spark.sql(f"DESCRIBE TABLE {name}")
+        return True
+    except Exception:
+        return False
+
+
+def get_modify_time(fi):
+    for attr in ("modification_time", "modificationTime", "modTime", "lastModified"):
+        if hasattr(fi, attr):
+            return int(getattr(fi, attr))
+    return 0
+
+
+def list_recursive(root_path: str):
+    stack = [root_path]
+    while stack:
+        current = stack.pop()
+        for fi in mssparkutils.fs.ls(current):
+            if getattr(fi, "isDir", False):
+                stack.append(fi.path)
+            else:
+                yield fi
+
+
+def ensure_dir(path: str):
+    mssparkutils.fs.mkdirs(path)
+
+
+def move_with_timestamp_if_exists(src_path: str, dest_dir: str) -> str:
+    """Move file to dest_dir (created if missing). If the name exists, append a UTC timestamp."""
+    ensure_dir(dest_dir)
+    filename = os.path.basename(src_path)
+    dest_path = f"{dest_dir.rstrip('/')}/{filename}"
+    if mssparkutils.fs.exists(dest_path):
+        name, ext = os.path.splitext(filename)
+        ts = utc_now().strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
+        dest_path = f"{dest_dir.rstrip('/')}/{name}_{ts}{ext}"
+    if not mssparkutils.fs.mv(src_path, dest_path, True, False):
+        raise IOError(f"Move failed: {src_path}")
+    return dest_path
+
+
+def archive_file(src_path: str, client_folder: str, duplicate: bool = False) -> str:
+    """Move a processed landing file to Archive/<client>/<yyyymmdd>/ (or _duplicates/<yyyymmdd>/)."""
+    day = utc_now().strftime("%Y%m%d")
+    sub = f"_duplicates/{day}" if duplicate else day
+    return move_with_timestamp_if_exists(src_path, f"{ARCHIVE_ROOT}/{client_folder}/{sub}")
+
+
+def compute_sha256(path: str) -> str:
+    df_bin = spark.read.format("binaryFile").option("pathGlobFilter", "*").load(path)
+    return df_bin.select(F.sha2(F.col("content"), 256).alias("sha256")).collect()[0]["sha256"]
+
+def classify_file(fi, cfg):
+    ext = get_extension(fi.name)
+    if ext in EXCEL_EXTENSIONS:
+        return "EXCEL"
+    if ext not in INGEST_EXTENSIONS:
+        return "UNSUPPORTED"
+    allowed = {x.strip().lower() for x in ((cfg or {}).get("file_extensions") or "").split(",") if x.strip()}
+    pattern = (cfg or {}).get("file_name_pattern")
+    if not cfg or not cfg.get("is_active") or ext not in allowed or (pattern and not fnmatch.fnmatchcase(fi.name, pattern)):
+        return "NOT_MATCHING_CONFIG"
+    return "INGEST"
+
+
+def exception_dest_dir(client, reason):
+    if reason not in EXCEPTION_REASONS:
+        raise ValueError(reason)
+    return f"{EXCEPTIONS_ROOT}/{client}/{reason}"
+
+
+def move_to_exception(fi, client, reason):
+    return move_with_timestamp_if_exists(fi.path, exception_dest_dir(client, reason))
+############################################################################################
+
+
+
+# ---------- generic writers (schema is read from the target table) ----------
+
+def write_control(table: str, rows: list):
+    """Append dict rows; columns are matched to the table schema, missing keys become NULL."""
+    if not rows:
+        return
+    schema = spark.table(table).schema
+    data = [tuple(r.get(f.name) for f in schema.fields) for r in rows]
+    spark.createDataFrame(data, schema).write.format("delta").mode("append").saveAsTable(table)
+
+
+def append_open_ended(table: str, rows: list):
+    """Append effective-dated rows; NULL effective_to becomes 9999-12-31."""
+    schema = spark.table(table).schema
+    data = [tuple(r.get(f.name) for f in schema.fields) for r in rows]
+    df = (spark.createDataFrame(data, schema)
+          .withColumn("effective_to", F.coalesce(F.col("effective_to"), F.to_timestamp(F.lit(OPEN_END)))))
+    df.write.format("delta").mode("append").saveAsTable(table)
+
+
+def ctx(key, default):
+    try:
+        return notebookutils.runtime.context.get(key) or default
+    except Exception:
+        return default
+
+
+RUN_BY = ctx("userName", "unknown")
+NOTEBOOK_NAME = ctx("currentNotebookName", "NB_Landing_To_Bronze")
+
+
+# ---------- batch_run_control ----------
+
+def start_batch():
+    write_control(T_BATCH, [{
+        "batch_id": BATCH_ID, "notebook_name": NOTEBOOK_NAME, "trigger_type": "pipeline" if pipeline_run_id else "manual",
+        "started_at": utc_now(), "status": "RUNNING",
+        "clients_processed": 0, "files_seen": 0, "files_loaded": 0, "files_skipped": 0, "files_failed": 0,
+        "run_by": RUN_BY,
+        "pipeline_run_id": PIPELINE_RUN_ID, "stage": LAYER,
+    }])
+
+
+def finalize_batch(clients_processed, batch_error=None):
+
+    counts = {
+        row["status"]: row["count"]
+        for row in (
+            spark.table(T_FILE_CONTROL)
+            .filter(F.col("batch_id") == BATCH_ID)
+            .groupBy("status")
+            .count()
+            .collect()
+        )
+    }
+
+    loaded = counts.get("SUCCESS", 0)
+
+    skipped = (
+        counts.get("SKIPPED_DUPLICATE", 0)
+        + counts.get("SKIPPED_IDENTICAL", 0)
+    )
+
+    failed = counts.get("FAILED", 0)
+
+    DeltaTable.forName(spark, T_BATCH).update(
+
+        condition=(
+            (F.col("batch_id") == BATCH_ID)
+            & (F.col("status") == "RUNNING")
+        ),
+
+        set={
+            "clients_processed":
+                F.lit(clients_processed).cast("int"),
+
+            "files_seen":
+                F.lit(sum(counts.values())).cast("int"),
+
+            "files_loaded":
+                F.lit(loaded).cast("int"),
+
+            "files_skipped":
+                F.lit(skipped).cast("int"),
+
+            "files_failed":
+                F.lit(failed).cast("int"),
+
+            "error_message":
+                F.lit(batch_error).cast("string"),
+
+            "stage":
+                F.lit("LANDING_TO_BRONZE")
+        }
+    )
+
+    print("Bronze processing metrics updated")
+
+
+
+# ---------- client_config ----------
+
+def get_client_config(client_folder: str):
+    rows = (spark.table(T_CLIENT)
+            .filter((F.col("client_folder") == client_folder) & (F.col("is_current") == True))
+            .limit(2).collect())
+    if len(rows) > 1:
+        raise RuntimeError("Multiple current client configurations")
+    return rows[0].asDict() if rows else None
+
+
+T_INGEST = f"{CS}.file_ingestion_config"
+
+def get_ingestion_config(client_code):
+    rows = (spark.table(T_INGEST)
+            .filter((F.col("client_code") == client_code) & (F.col("is_current") == True))
+            .limit(2).collect())
+    if len(rows) > 1:
+        raise RuntimeError("Multiple current ingestion configurations")
+    return rows[0].asDict() if rows else {}
+
+# ---------- watermark_control ----------
+
+def update_watermark(client_code, target_table, loaded_rows, client_failed):
+    ex = (spark.table(T_WATERMARK)
+          .filter((F.col("client_code") == client_code) & (F.col("layer") == LAYER))
+          .limit(1).collect())
+    old = ex[0].asDict() if ex else {}
+
+    mts = [r["file_modified_time"] for r in loaded_rows if r.get("file_modified_time") is not None]
+    vers = [r["file_version"] for r in loaded_rows if r.get("file_version") is not None]
+
+    if client_failed and loaded_rows:
+        run_status = "PARTIAL"
+    elif client_failed:
+        run_status = "FAILED"
+    else:
+        run_status = "SUCCESS"
+
+    new = {
+        "client_code": client_code, "layer": LAYER, "target_table": target_table,
+        "last_file_modified_time": max([x for x in mts + [old.get("last_file_modified_time")] if x is not None], default=None),
+        "last_file_version": max([x for x in vers + [old.get("last_file_version")] if x is not None], default=None),
+        "last_ingestion_ts": utc_now() if loaded_rows else old.get("last_ingestion_ts"),
+        "last_batch_id": BATCH_ID,
+        "last_success_batch_id": old.get("last_success_batch_id") if client_failed else BATCH_ID,
+        "last_run_status": run_status, "updated_at": utc_now(),
+    }
+    schema = spark.table(T_WATERMARK).schema
+    src = spark.createDataFrame([tuple(new.get(f.name) for f in schema.fields)], schema)
+    (DeltaTable.forName(spark, T_WATERMARK).alias("t")
+     .merge(src.alias("s"), "t.client_code = s.client_code AND t.layer = s.layer")
+     .whenMatchedUpdateAll().whenNotMatchedInsertAll().execute())
+
+
+# ---------- schema_registry ----------
+
+def register_schema(client_code, bronze_table, header_map) -> int:
+    """Create a new schema version if the bronze business columns changed. Returns current version."""
+    tbl_schema = spark.table(bronze_table).schema
+    cols = [(f.name, f.dataType.simpleString()) for f in tbl_schema.fields if not f.name.startswith("_")]
+
+    cur = (spark.table(T_SCHEMA_REG)
+           .filter((F.col("bronze_table") == bronze_table) & (F.col("is_current") == True))
+           .orderBy("ordinal_position").collect())
+    cur_cols = [(r["column_name"], r["data_type"]) for r in cur]
+    cur_ver = cur[0]["schema_version"] if cur else 0
+    if cur:
+        raise RuntimeError("Bootstrap cannot replace a current specification")
+    historical = spark.table(T_SCHEMA_REG).filter(F.col("bronze_table") == bronze_table)
+    cur_ver = historical.agg(F.max("schema_version")).first()[0] or 0
+
+    if cur_cols == cols and cur:
+        return cur_ver
+
+    if cur:
+        (DeltaTable.forName(spark, T_SCHEMA_REG).update(
+            condition=f"bronze_table = '{bronze_table}' AND is_current = true",
+            set={"is_current": F.lit(False), "effective_to": F.current_timestamp()}))
+
+    new_ver = cur_ver + 1
+    now = utc_now()
+    reason = "Initial schema" if not cur else "Column set changed"
+    rows = [{
+        "client_code": client_code, "bronze_table": bronze_table, "schema_version": new_ver,
+        "column_name": n, "source_header": header_map.get(n), "ordinal_position": i, "data_type": t,
+        "effective_from": now, "effective_to": None, "is_current": True,
+        "change_reason": reason, "created_by": RUN_BY, "created_at": now,
+    } for i, (n, t) in enumerate(cols, 1)]
+    append_open_ended(T_SCHEMA_REG, rows)
+    return new_ver
+
+
+# ---------- archive bookkeeping ----------
+
+def record_archive(updates: list):
+    """updates = [(file_id, archive_path), ...] -> stored on file_processing_control."""
+    if not updates:
+        return
+    if "archive_path" not in [c.lower() for c in spark.table(T_FILE_CONTROL).columns]:
+        print("WARNING: archive_path column missing in file_processing_control; "
+              "run NB_Control_Tables_Setup to add it. Files were still archived.")
+        return
+    src = spark.createDataFrame(
+        [(fid, p, utc_now()) for fid, p in updates],
+        "file_id string, archive_path string, archived_at timestamp")
+    (DeltaTable.forName(spark, T_FILE_CONTROL).alias("t")
+     .merge(src.alias("s"), "t.file_id = s.file_id")
+     .whenMatchedUpdate(set={"archive_path": "s.archive_path", "archived_at": "s.archived_at"})
+     .execute())
+
+
+# ---------- row builders ----------
+
+def make_control_row(client_code, client_folder, source_path, file_name, file_size, file_modified_time,
+                     sha256, file_version, status, target_table, decision, config_version,
+                     row_count=0, error_message=None):
+    return {
+        "file_id": str(uuid.uuid4()), "client_code": client_code, "client_folder": client_folder,
+        "source_path": source_path, "file_name": file_name, "file_size": file_size,
+        "sha256": sha256, "file_version": file_version, "status": status,
+        "batch_id": BATCH_ID, "target_table": target_table, "row_count": row_count,
+        "processed_at": utc_now(), "error_message": error_message,
+        "decision": decision, "file_modified_time": file_modified_time,
+        "client_config_version": config_version, "schema_version": None,
+        "pipeline_run_id": PIPELINE_RUN_ID, "source_row_count": row_count, "spec_version": None
+    }
+
+
+def make_exception_row(client_code, client_folder, fi, reason, moved_to):
+        return {
+        "exception_id": str(uuid.uuid4()), "file_id": str(uuid.uuid4()),
+        "batch_id": BATCH_ID, "client_code": client_code,
+        "client_folder": client_folder, "source_path": fi.path, "moved_to_path": moved_to,
+        "file_name": fi.name, "file_ext": get_extension(fi.name), "reason": reason,
+        "logged_at": utc_now(),
+    }
+
+
+def make_error_row(file_id, client_code, stage, e, severity="ERROR", record_key=None, source_row_number=None):
+    """Call inside an except block so the stack trace is available."""
+    return {
+        "error_id": str(uuid.uuid4()), "file_id": file_id, "batch_id": BATCH_ID,
+        "client_code": client_code, "stage": stage, "error_type": type(e).__name__,
+        "error_message": str(e)[:4000], "stack_trace": traceback.format_exc()[:8000],
+        "logged_at": utc_now(),
+        "severity": severity, "record_key": record_key, "source_row_number": source_row_number,
+    }
+
+
+def make_summary(client_folder, table, row_count, files_loaded, excel_moved, excel_path, status,
+                 files_archived=0):
+    return {"client_folder": client_folder, "bronze_table": table, "row_count": row_count,
+            "files_loaded": files_loaded, "files_archived": files_archived,
+            "excel_moved": excel_moved, "excel_exception_path": excel_path, "status": status}
+
+
+# ---------- idempotency / versioning decision ----------
+
+def decide_action(control_df, source_path, sha256, target_table):
+    """Return (decision, file_version, to_process)."""
+    prior = control_df.filter(F.col("source_path") == source_path)
+    prior_success = prior.filter(F.col("status") == "SUCCESS")
+
+    has_any_success = prior_success.limit(1).count() > 0
+    has_success_same_hash = prior_success.filter(F.col("sha256") == sha256).limit(1).count() > 0
+    max_version = prior.agg(F.max("file_version")).collect()[0][0] or 0
+    has_failed_same_hash = prior.filter(
+        (F.col("status") == "FAILED") & (F.col("sha256") == sha256)).limit(1).count() > 0
+
+    if has_success_same_hash:
+        if table_exists(target_table):
+            same_version = prior_success.filter(F.col("sha256") == sha256).agg(F.max("file_version")).first()[0]
+            return "SKIP_SAME_CONTENT", same_version, False
+        return "RELOAD_MISSING_TABLE", max_version, True
+
+    next_version = (max_version + 1) if has_any_success else 1
+    if has_failed_same_hash:
+        return "RETRY_FAILED", next_version, True
+    return ("NEW_VERSION" if has_any_success else "NEW"), next_version, True
+
+class InvalidFile(Exception):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+def resolve_reader_settings(cfg):
+    ing = get_ingestion_config(cfg["client_code"])
+    def setting(key, fallback=None):
+        return ing[key] if ing.get(key) is not None else fallback
+    delimiter = setting("delimiter", cfg.get("file_delimiter"))
+    if delimiter == r"\t":
+        delimiter = "\t"
+    header = setting("has_header", cfg.get("has_header"))
+    if not isinstance(delimiter, str) or len(delimiter) != 1 or header is None:
+        raise RuntimeError("Configure a single-character delimiter and has_header")
+    if setting("skip_rows", 0) or setting("trailer_rows", 0):
+        raise RuntimeError("skip_rows/trailer_rows are not supported")
+    return dict(delimiter=delimiter, header=bool(header), encoding=setting("encoding", cfg.get("encoding") or "UTF-8"),
+                quote=setting("quote_char", '"'), escape=setting("escape_char", '"'), null_marker=setting("null_marker"))
+
+
+def build_csv_reader(settings, text):
+    # Python CSV validates exact record width; Spark CSV FAILFAST alone does not.
+    q, e = settings["quote"], settings["escape"]
+    return csv.reader(io.StringIO(text, newline=""), delimiter=settings["delimiter"],
+                      quotechar=q or None, escapechar=e if e and e != q else None,
+                      doublequote=e == q, strict=True, quoting=csv.QUOTE_MINIMAL if q else csv.QUOTE_NONE)
+
+
+def get_latest_spec(client_code, target):
+    rows = [r.asDict() for r in spark.table(T_SCHEMA_REG).filter(
+        (F.col("bronze_table") == target) & (F.col("is_current") == True)).orderBy("ordinal_position").collect()]
+    if not rows:
+        return []
+    if len({r["schema_version"] for r in rows}) != 1 or any(r["client_code"] != client_code for r in rows):
+        raise RuntimeError("Ambiguous current specification")
+    names = [r["column_name"] for r in rows]
+    headers = [r["source_header"] for r in rows]
+    if (any(not x or x.startswith("_") for x in names) or len(set(x.lower() for x in names)) != len(names)
+        or any(not x for x in headers) or len(set(x.lower() for x in headers)) != len(headers)
+        or [r["ordinal_position"] for r in rows] != list(range(1, len(rows)+1))
+        or any((r["data_type"] or "").lower() != "string" for r in rows)):
+        raise RuntimeError("Invalid registry specification")
+    return rows
+
+
+def validate_file_structure(headers, spec, has_header):
+    if not spec:
+        if REQUIRE_SPEC or not has_header:
+            raise InvalidFile("SPEC_MISSING", "Current specification required")
+        if any(not h.strip() for h in headers) or len(set(h.lower() for h in headers)) != len(headers):
+            raise InvalidFile("SPEC_MISMATCH", "Empty or duplicate headers")
+        names = [sanitize_name(h) for h in headers]
+        if any(not x or x.startswith("_") for x in names) or len(set(names)) != len(names):
+            raise InvalidFile("SPEC_MISMATCH", "Invalid or colliding normalized headers")
+        return names, list(range(len(headers)))
+    expected = [r["source_header"] for r in spec]
+    names = [r["column_name"] for r in spec]
+    if not has_header:
+        if len(headers) != len(expected):
+            raise InvalidFile("SPEC_MISMATCH", "Headerless width differs from specification")
+        return names, list(range(len(names)))
+    missing = set(expected) - set(headers)
+    extra = set(headers) - set(expected)
+    if (missing or (extra and not SPEC_ALLOW_EXTRA_COLUMNS) or any(not h.strip() for h in headers)
+        or len(set(h.lower() for h in headers)) != len(headers)
+        or (SPEC_ENFORCE_COLUMN_ORDER and [h for h in headers if h in expected] != expected)):
+        raise InvalidFile("SPEC_MISMATCH", f"Missing={sorted(missing)}; extra={sorted(extra)}; check order/duplicates")
+    return names, [headers.index(h) for h in expected]
+
+
+def parse_flat_file(fi, settings, spec):
+    if fi.size > MAX_FILE_BYTES:
+        raise RuntimeError("File exceeds bounded parser limit; retain in landing")
+    if not spec and (REQUIRE_SPEC or not settings["header"]):
+        raise InvalidFile("SPEC_MISSING", "Current specification required")
+    # Read bytes once, preserving encoding and original header names.
+    raw = spark.read.format("binaryFile").load(fi.path).select("content").first()[0]
+    if len(raw) > MAX_FILE_BYTES:
+        raise RuntimeError("File exceeds bounded parser limit")
+    import hashlib
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        reader = build_csv_reader(settings, bytes(raw).decode(settings["encoding"]).lstrip("\ufeff"))
+        first = next(reader)
+        headers = first if settings["header"] else [str(i) for i in range(len(first))]
+        names, indexes = validate_file_structure(headers, spec, settings["header"])
+        from itertools import chain
+        records = reader if settings["header"] else chain([first], reader)
+        data = []
+        for row in records:
+            if not row:
+                continue
+            if len(row) != len(headers):
+                raise InvalidFile("SPEC_MISMATCH", f"Record width mismatch at line {reader.line_num}")
+            data.append(tuple(None if row[i] == settings["null_marker"] else row[i] for i in indexes))
+        if not data:
+            raise InvalidFile("PARSE_FAILED", "No data records")
+    except (UnicodeError, csv.Error, StopIteration) as e:
+        raise InvalidFile("PARSE_FAILED", str(e)) from e
+    schema = StructType([StructField(name, StringType(), True) for name in names])
+    return spark.createDataFrame(data, schema), dict(zip(names, [headers[i] for i in indexes])), len(data), digest
+
+
+def handle_invalid_file(fi, row, reason, error):
+    row.update(status="FAILED", error_message=f"[{reason}] {str(error)[:3800]}")
+    write_control(T_FILE_CONTROL, [row])
+    write_control(T_ERROR, [make_error_row(row["file_id"], row["client_code"], reason, error)])
+    exception = make_exception_row(row["client_code"], row["client_folder"], fi, reason, None)
+    exception["file_id"] = row["file_id"]
+    write_control(T_EXCEPTION, [exception])
+    dest = move_to_exception(fi, row["client_folder"], reason)
+    DeltaTable.forName(spark, T_EXCEPTION).update(
+        F.col("exception_id") == exception["exception_id"], {"moved_to_path": F.lit(dest)})
+    return dest
+
+
+def process_file(fi, folder, cfg, target):
+    code = (cfg or {}).get("client_code") or folder
+    row = make_control_row(code, folder, fi.path, fi.name, fi.size, get_modify_time(fi),
+                           None, None, "FAILED", target, None, (cfg or {}).get("version_no"))
+    classification = classify_file(fi, cfg)
+    reasons = {"EXCEL":"EXCEL", "UNSUPPORTED":"UNSUPPORTED_EXTENSION", "NOT_MATCHING_CONFIG":"NOT_MATCHING_CLIENT_CONFIG"}
+    if classification != "INGEST":
+        return row, handle_invalid_file(fi, row, reasons[classification], ValueError(classification))
+    try:
+        settings = resolve_reader_settings(cfg)
+        spec = get_latest_spec(code, target)
+        if fi.size > MAX_FILE_BYTES:
+            raise RuntimeError("File exceeds bounded parser limit")
+        sha = compute_sha256(fi.path)
+        decision, version, load = decide_action(spark.table(T_FILE_CONTROL), fi.path, sha, target)
+        row.update(sha256=sha, file_version=version, decision=decision)
+        if not load:
+            row["status"] = "SKIPPED_DUPLICATE"
+            write_control(T_FILE_CONTROL, [row])
+            return row, None
+        df, mapping, count, parsed_hash = parse_flat_file(fi, settings, spec)
+        if sha != parsed_hash:
+            raise RuntimeError("Source changed during processing")
+        df = (df.withColumn("_source_file", F.lit(fi.name)).withColumn("_source_path", F.lit(fi.path))
+              .withColumn("_file_ext", F.lit(get_extension(fi.name))).withColumn("_ingestion_ts", F.current_timestamp())
+              .withColumn("_client_code", F.lit(code)).withColumn("_client_folder", F.lit(folder))
+              .withColumn("_file_sha256", F.lit(sha)).withColumn("_file_version", F.lit(version))
+              .withColumn("_batch_id", F.lit(BATCH_ID)))
+        if table_exists(target):
+            actual = {f.name:f.dataType.simpleString() for f in spark.table(target).schema}
+            incoming = {f.name:f.dataType.simpleString() for f in df.schema}
+            if actual != incoming:
+                raise InvalidFile("SPEC_MISMATCH", "Bronze target schema differs from incoming schema")
+            prior = spark.table(target).filter((F.col("_source_path") == fi.path) & (F.col("_file_sha256") == sha) & (F.col("_file_version") == version))
+            if prior.limit(1).count():
+                raise RuntimeError("Existing Bronze rows without matching successful control: reconcile before retry")
+        df.write.format("delta").option("mergeSchema", "false").mode("append").saveAsTable(target)
+        ver = spec[0]["schema_version"] if spec else register_schema(code, target, mapping)
+        actual_count = spark.table(target).filter((F.col("_batch_id") == BATCH_ID) & (F.col("_source_path") == fi.path)).count()
+        write_control(T_RECON, [{"recon_id":str(uuid.uuid4()), "file_id":row["file_id"], "batch_id":BATCH_ID,
+            "client_code":code, "target_table":target, "source_row_count":count, "bronze_row_count":actual_count,
+            "difference":count-actual_count, "recon_status":"MATCH" if count == actual_count else "MISMATCH",
+            "checked_at":utc_now(), "stage":"BRONZE", "silver_row_count":None, "quarantine_row_count":None}])
+        if actual_count != count:
+            raise RuntimeError("Bronze reconciliation mismatch")
+        row.update(status="SUCCESS", row_count=count, source_row_count=count, schema_version=ver, spec_version=str(ver))
+        write_control(T_FILE_CONTROL, [row])
+        return row, None
+    except InvalidFile as e:
+        return row, handle_invalid_file(fi, row, e.reason, e)
+    except Exception as e:
+        row.update(status="FAILED", error_message=str(e)[:3900])
+        write_control(T_FILE_CONTROL, [row])
+        write_control(T_ERROR, [make_error_row(row["file_id"], code, LAYER, e)])
+        return row, None
+########################################################################################
+
+
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {BRONZE_SCHEMA}")
+
+missing = [t for t in REQUIRED_CONTROL_TABLES if not table_exists(t)]
+if missing:
+    raise RuntimeError("Missing control tables:\n  " + "\n  ".join(missing) +
+                       "\nRun NB_Control_Tables_Setup first.")
+
+# The archive must be outside the landing zone, otherwise archived files would be re-ingested
+assert not ARCHIVE_ROOT.rstrip("/").lower().startswith(LANDING_ROOT.rstrip("/").lower()), \
+    "ARCHIVE_ROOT must not be inside LANDING_ROOT"
+
+# Create the archive (and exceptions) folders in the Files section if they do not exist
+if ARCHIVE_ENABLED:
+    ensure_dir(ARCHIVE_ROOT)
+    print(f"Archive root ready: {ARCHIVE_ROOT}")
+ensure_dir(EXCEPTIONS_ROOT)
+
+print(f"Landing root: {LANDING_ROOT}")
+client_dirs = [fi for fi in mssparkutils.fs.ls(LANDING_ROOT) if getattr(fi, "isDir", False)]
+if client_folder_filter:
+    client_dirs = [d for d in client_dirs if d.name.rstrip("/") == client_folder_filter]
+    if not client_dirs:
+        raise RuntimeError("Requested client folder not found")
+
+print("Discovered client folders:")
+for d in client_dirs:
+    name = d.name.rstrip("/")
+    if ARCHIVE_ENABLED:
+        ensure_dir(f"{ARCHIVE_ROOT}/{name}")          # Files/Archive/<client>
+    cfg = get_client_config(name)
+    tbl = cfg["bronze_table_name"] if cfg else "UNCONFIGURED"
+    print(f" - {name} -> {BRONZE_SCHEMA}.{tbl}  | archive: {ARCHIVE_ROOT}/{name}")
+
+
+#############################################################################################
+
+def process_client(client_dir):
+    folder = client_dir.name.rstrip("/")
+    cfg = get_client_config(folder)
+    target = None
+    if cfg and cfg.get("is_active"):
+        name = cfg.get("bronze_table_name")
+        if not name or not name.replace("_", "").isalnum():
+            raise RuntimeError("Invalid configured Bronze table name")
+        target = f"{BRONZE_SCHEMA}.{name}"
+    rows, excel_paths = [], []
+    for fi in sorted(list_recursive(client_dir.path), key=lambda x: x.path):
+        if file_path_filter and fi.path != file_path_filter and not fi.path.endswith("/" + file_path_filter.lstrip("/")):
+            continue
+        row, dest = process_file(fi, folder, cfg, target)
+        rows.append(row)
+        if dest and get_extension(fi.name) in EXCEL_EXTENSIONS:
+            excel_paths.append(dest)
+    loaded = [r for r in rows if r["status"] == "SUCCESS"]
+    failed = any(r["status"] == "FAILED" for r in rows)
+    if target and rows:
+        update_watermark(cfg["client_code"], target, loaded, failed)
+    archived = 0
+    if ARCHIVE_ENABLED:
+        for row in rows:
+            if row["status"] not in {"SUCCESS", "SKIPPED_DUPLICATE"}:
+                continue
+            try:
+                dest = archive_file(row["source_path"], folder, row["status"] == "SKIPPED_DUPLICATE")
+                record_archive([(row["file_id"], dest)])
+                archived += 1
+            except Exception as e:
+                write_control(T_ERROR, [make_error_row(row["file_id"], row["client_code"], "ARCHIVE", e)])
+                raise
+    return make_summary(folder, target, sum(r["row_count"] for r in loaded), len(loaded),
+                        len(excel_paths), exception_dest_dir(folder, "EXCEL") if excel_paths else None,
+                        "Loaded with failures" if failed else "Completed", archived)
+#################################################################################################
+
+
+
+batch_rows = (
+    spark.table(T_BATCH)
+    .filter(
+        (F.col("batch_id") == BATCH_ID)
+        & (F.col("pipeline_run_id") == PIPELINE_RUN_ID)
+        & (F.col("status") == "RUNNING")
+    )
+    .limit(2)
+    .collect()
+)
+
+if len(batch_rows) != 1:
+
+    raise RuntimeError(
+        f"Valid initialized batch not found: {BATCH_ID}"
+    )
+
+print(f"Initialized batch validated: {BATCH_ID}")
+
+summary_rows, batch_error = [], None
+
+try:
+    for client_dir in client_dirs:
+        try:
+            summary_rows.append(process_client(client_dir))
+        except Exception as e:
+            name = client_dir.name.rstrip("/")
+            print(f"ERROR processing client {name}: {str(e)[:500]}")
+            write_control(T_ERROR, [make_error_row(None, name, "CLIENT", e)])
+            summary_rows.append(make_summary(name, None, 0, 0, 0, None, f"ERROR: {str(e)[:300]}"))
+            batch_error = str(e)[:4000]
+except Exception as e:
+    batch_error = str(e)[:4000]
+    raise
+finally:
+    finalize_batch(len(summary_rows), batch_error)
+
+
+##################################################################
+
+print(f"Batch {BATCH_ID}")
+for row in summary_rows:
+    print({k:v for k,v in row.items() if k != "excel_exception_path"})
+#####################################################################
+
+batch_record = (
+    spark.table(T_BATCH)
+    .filter(F.col("batch_id") == BATCH_ID)
+    .first()
+)
+
+if batch_record is None:
+    raise RuntimeError("Batch record not found")
+
+loaded = int(batch_record["files_loaded"] or 0)
+failed = int(batch_record["files_failed"] or 0)
+skipped = int(batch_record["files_skipped"] or 0)
+
+if batch_error:
+    bronze_status = "FAILED"
+
+elif failed > 0:
+    bronze_status = "PARTIAL" if loaded > 0 else "FAILED"
+
+elif loaded > 0:
+    bronze_status = "SUCCESS"
+
+elif skipped > 0:
+    bronze_status = "SKIPPED"
+
+else:
+    bronze_status = "NO_FILES"
+
+result = {
+    "batch_id": BATCH_ID,
+    "status": bronze_status,
+    "files_loaded": loaded,
+    "files_failed": failed,
+    "files_skipped": skipped
+}
+
+print(json.dumps(result, indent=4))
+
+notebookutils.notebook.exit(
+    json.dumps(result)
+)
