@@ -1,0 +1,183 @@
+pipeline_run_id = ""
+client_name = ""
+dataset_name = ""
+file_name = ""
+file_path = ""
+
+#################################
+
+import uuid
+import json
+import notebookutils
+
+from datetime import datetime, timezone
+from pyspark.sql import functions as F
+from delta.tables import DeltaTable
+
+LAKEHOUSE = "LH_EnterPrize_Claims_2"
+CONTROL_SCHEMA = f"{LAKEHOUSE}.Control"
+
+T_BATCH = f"{CONTROL_SCHEMA}.batch_run_control"
+T_CLIENT = f"{CONTROL_SCHEMA}.client_config"
+T_INGEST = f"{CONTROL_SCHEMA}.file_ingestion_config"
+
+NOTEBOOK_NAME = "NB_Initialize_Batch"
+
+######################################################################
+
+required_tables = [
+    T_BATCH,
+    T_CLIENT,
+    T_INGEST
+]
+
+for table in required_tables:
+
+    if not spark.catalog.tableExists(table):
+        raise RuntimeError(
+            f"Required control table missing: {table}"
+        )
+
+    print(f"Validated: {table}")
+
+######################################################################
+
+if not pipeline_run_id:
+    raise ValueError("pipeline_run_id is required")
+
+if not client_name:
+    raise ValueError("client_name is required")
+
+client_rows = (
+    spark.table(T_CLIENT)
+    .filter(
+        (F.col("client_folder") == client_name) &
+        (F.col("is_current") == True) &
+        (F.col("is_active") == True)
+    )
+    .limit(2)
+    .collect()
+)
+
+if len(client_rows) != 1:
+    raise RuntimeError(
+        f"Expected one active configuration for {client_name}"
+    )
+
+client_config = client_rows[0].asDict()
+
+client_code = client_config["client_code"]
+bronze_table_name = client_config["bronze_table_name"]
+
+ingestion_rows = (
+    spark.table(T_INGEST)
+    .filter(
+        (F.col("client_code") == client_code) &
+        (F.col("is_current") == True)
+    )
+    .limit(2)
+    .collect()
+)
+
+if len(ingestion_rows) != 1:
+    raise RuntimeError(
+        f"Invalid ingestion configuration for {client_code}"
+    )
+
+bronze_table = (
+    f"{LAKEHOUSE}.bronze.{bronze_table_name}"
+)
+
+print("Client:", client_code)
+print("Bronze table:", bronze_table)
+
+#############################################################################
+
+BATCH_ID = str(
+    uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        f"EnterpriseClaims:{pipeline_run_id}"
+    )
+)
+
+existing_batch = (
+    spark.table(T_BATCH)
+    .filter(F.col("batch_id") == BATCH_ID)
+    .limit(2)
+    .collect()
+)
+
+if len(existing_batch) > 1:
+    raise RuntimeError("Duplicate batch control records")
+
+if existing_batch:
+
+    if existing_batch[0]["status"] != "RUNNING":
+        raise RuntimeError(
+            "Existing batch is not in RUNNING status"
+        )
+
+    print(f"Reusing batch: {BATCH_ID}")
+
+else:
+
+    batch_record = {
+        "batch_id": BATCH_ID,
+        "notebook_name": NOTEBOOK_NAME,
+        "trigger_type": "pipeline",
+        "started_at": datetime.now(timezone.utc),
+        "status": "RUNNING",
+        "clients_processed": 0,
+        "files_seen": 0,
+        "files_loaded": 0,
+        "files_skipped": 0,
+        "files_failed": 0,
+        "run_by": "Fabric Pipeline",
+        "pipeline_run_id": pipeline_run_id,
+        "stage": "LANDING_TO_BRONZE"
+    }
+
+    schema = spark.table(T_BATCH).schema
+
+    batch_df = spark.createDataFrame(
+        [
+            tuple(
+                batch_record.get(field.name)
+                for field in schema.fields
+            )
+        ],
+        schema
+    )
+
+    (
+        batch_df.write
+        .format("delta")
+        .mode("append")
+        .saveAsTable(T_BATCH)
+    )
+
+    print(f"Created batch: {BATCH_ID}")
+
+
+########################################################
+
+result = {
+    "batch_id": BATCH_ID,
+    "pipeline_run_id": pipeline_run_id,
+    "client_code": client_code,
+    "client_name": client_name,
+    "dataset_name": dataset_name,
+    "file_name": file_name,
+    "file_path": file_path,
+    "bronze_table": bronze_table,
+    "staging_table": "oneCliams.staging.claims_standardised",
+    "process_file": True,
+    "status": "RUNNING"
+}
+
+print(json.dumps(result, indent=4))
+
+notebookutils.notebook.exit(
+    json.dumps(result)
+)
+
