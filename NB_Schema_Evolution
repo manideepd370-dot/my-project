@@ -1,0 +1,45 @@
+from pyspark.sql import functions as F
+from delta.tables import DeltaTable
+
+LAKEHOUSE = "LH_EnterPrize_Claims_2"
+
+T_SCHEMA_REG = (
+    f"{LAKEHOUSE}.Control.schema_registry"
+)
+
+p_client_code = "CBG"
+
+current_schema = (
+    spark.table(T_SCHEMA_REG)
+    .filter(
+        (F.col("client_code") == p_client_code) &
+        (F.col("is_current") == True)
+    )
+    .orderBy(
+        "bronze_table",
+        "ordinal_position"
+    )
+)
+
+display(current_schema)
+
+
+##########################################################
+
+
+display(
+    spark.table(T_SCHEMA_REG)
+    .filter(F.col("is_current") == True)
+    .groupBy(
+        "client_code",
+        "bronze_table"
+    )
+    .agg(
+        F.countDistinct(
+            "schema_version"
+        ).alias("active_versions")
+    )
+    .filter(
+        F.col("active_versions") != 1
+    )
+)
