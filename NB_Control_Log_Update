@@ -1,0 +1,532 @@
+# Pipeline input parameters
+
+batch_id = ""
+pipeline_run_id = ""
+
+client_name = ""
+dataset_name = ""
+file_name = ""
+
+processing_stage = ""
+processing_status = ""
+error_message = ""
+
+#################################################3
+
+import json
+import uuid
+import traceback
+
+from datetime import datetime, timezone
+from pyspark.sql import functions as F
+from pyspark.sql import types as T
+from delta.tables import DeltaTable
+
+spark.conf.set("spark.sql.session.timeZone", "UTC")
+
+print("Required libraries imported successfully.")
+
+#########################################################
+
+CONTROL_SCHEMA = "Control"
+
+BATCH_TABLE = f"{CONTROL_SCHEMA}.batch_run_control"
+
+FILE_TABLE = f"{CONTROL_SCHEMA}.file_processing_control"
+
+ERROR_TABLE = f"{CONTROL_SCHEMA}.error_log"
+
+RECON_TABLE = f"{CONTROL_SCHEMA}.reconciliation_log"
+
+EXCEPTION_TABLE = f"{CONTROL_SCHEMA}.file_exception_log"
+
+print("Control table configuration completed.")
+
+####################################################################
+
+
+control_tables = [
+    BATCH_TABLE,
+    FILE_TABLE,
+    ERROR_TABLE,
+    RECON_TABLE,
+    EXCEPTION_TABLE
+]
+
+for table_name in control_tables:
+
+    print("\n" + "=" * 70)
+    print(f"TABLE: {table_name}")
+    print("=" * 70)
+
+    if spark.catalog.tableExists(table_name):
+        spark.table(table_name).printSchema()
+    else:
+        print(f"TABLE NOT FOUND: {table_name}")
+
+
+############################################################################
+
+
+# Batch control column mapping
+BATCH_CONFIG = {
+    "key": "batch_id",
+    "status": "status",
+    "end_time": "ended_at"
+}
+
+# File processing column mapping
+FILE_CONFIG = {
+    "batch_key": "batch_id",
+    "file_key": "file_id",
+    "file_name": "file_name",
+    "status": "status"
+}
+
+# Error log column mapping
+ERROR_CONFIG = {
+    "error_id": "error_id",
+    "file_id": "file_id",
+    "batch_id": "batch_id",
+    "source_feed": "source_feed",
+    "stage": "stage",
+    "error_type": "error_type",
+    "error_message": "error_message",
+    "logged_at": "logged_at",
+    "severity": "severity"
+}
+
+
+#################################################################
+
+processing_stage = processing_stage.strip()
+
+processing_status = processing_status.strip().upper()
+
+ALLOWED_STAGES = [
+    "Initialize",
+    "Schema_Validation",
+    "Bronze",
+    "Staging",
+    "Silver",
+    "Finalize"
+]
+
+ALLOWED_STATUSES = [
+    "RECEIVED",
+    "IN_PROGRESS",
+    "BRONZE_LOADED",
+    "STAGED",
+    "SUCCESS",
+    "FAILED",
+    "FINALIZATION_FAILED"
+]
+
+if not pipeline_run_id:
+    raise ValueError("pipeline_run_id is required.")
+
+if processing_stage not in ALLOWED_STAGES:
+    raise ValueError(
+        f"Invalid processing stage: {processing_stage}"
+    )
+
+if processing_status not in ALLOWED_STATUSES:
+    raise ValueError(
+        f"Invalid processing status: {processing_status}"
+    )
+
+if processing_status == "SUCCESS" and not batch_id:
+    raise ValueError(
+        "batch_id is required for successful finalization."
+    )
+
+if not batch_id and processing_stage != "Initialize":
+    raise ValueError(
+        "batch_id is required after initialization."
+    )
+
+current_timestamp = datetime.now(
+    timezone.utc
+).replace(tzinfo=None)
+
+print("Pipeline parameter validation completed.")
+
+print(f"Batch ID        : {batch_id}")
+print(f"Pipeline Run ID : {pipeline_run_id}")
+print(f"Client          : {client_name}")
+print(f"Stage           : {processing_stage}")
+print(f"Status          : {processing_status}")
+
+######################################################################
+
+
+def validate_columns(table_name, required_columns):
+
+    if not spark.catalog.tableExists(table_name):
+        raise ValueError(
+            f"Control table does not exist: {table_name}"
+        )
+
+    existing_columns = spark.table(table_name).columns
+
+    missing_columns = [
+        col for col in required_columns
+        if col not in existing_columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            f"Missing columns in {table_name}: "
+            f"{missing_columns}"
+        )
+
+
+def update_delta_table(
+    table_name,
+    condition,
+    update_values
+):
+
+    validate_columns(
+        table_name,
+        list(update_values.keys())
+    )
+
+    matched_count = (
+        spark.table(table_name)
+        .filter(condition)
+        .count()
+    )
+
+    if matched_count == 0:
+        raise ValueError(
+            f"No matching control record in {table_name}"
+        )
+
+    if matched_count != 1:
+        raise ValueError(
+            f"Expected one matching record in {table_name}, "
+            f"found {matched_count}"
+        )
+
+    delta_table = DeltaTable.forName(
+        spark,
+        table_name
+    )
+
+    update_expression = {
+        column_name: F.lit(value)
+        for column_name, value in update_values.items()
+    }
+
+    delta_table.update(
+        condition=condition,
+        set=update_expression
+    )
+
+    print(f"Updated table: {table_name}")
+
+    return matched_count
+
+
+##################################################################
+
+def update_batch_status():
+
+    if not batch_id:
+        return 0
+
+    validate_columns(
+        BATCH_TABLE,
+        [BATCH_CONFIG["key"]]
+    )
+
+    condition = (
+        F.col(BATCH_CONFIG["key"]) == batch_id
+    )
+
+    update_values = {
+        BATCH_CONFIG["status"]: processing_status
+    }
+
+    terminal_statuses = [
+        "SUCCESS",
+        "FAILED",
+        "FINALIZATION_FAILED"
+    ]
+
+    if processing_status in terminal_statuses:
+
+        update_values[
+            BATCH_CONFIG["end_time"]
+        ] = current_timestamp
+
+    return update_delta_table(
+        BATCH_TABLE,
+        condition,
+        update_values
+    )
+
+
+def get_file_condition():
+
+    validate_columns(
+        FILE_TABLE,
+        [
+            FILE_CONFIG["batch_key"],
+            FILE_CONFIG["file_name"],
+            FILE_CONFIG["file_key"]
+        ]
+    )
+
+    return (
+        (F.col(FILE_CONFIG["batch_key"]) == batch_id)
+        &
+        (F.col(FILE_CONFIG["file_name"]) == file_name)
+    )
+
+
+def update_file_status():
+
+    if not batch_id:
+        return 0
+
+    if not file_name:
+        raise ValueError("file_name is required.")
+
+    condition = get_file_condition()
+
+    update_values = {
+        FILE_CONFIG["status"]: processing_status
+    }
+
+    return update_delta_table(
+        FILE_TABLE,
+        condition,
+        update_values
+    )
+
+
+def get_file_id():
+
+    if not batch_id or not file_name:
+        return None
+
+    records = (
+        spark.table(FILE_TABLE)
+        .filter(get_file_condition())
+        .select(FILE_CONFIG["file_key"])
+        .limit(2)
+        .collect()
+    )
+
+    if len(records) > 1:
+        raise ValueError(
+            "Multiple file control records found."
+        )
+
+    if len(records) == 1:
+        return records[0][0]
+
+    return None
+
+#################################################################
+
+
+
+def insert_error_log():
+
+    error_schema = spark.table(ERROR_TABLE).schema
+
+    required_columns = list(ERROR_CONFIG.values())
+
+    validate_columns(
+        ERROR_TABLE,
+        required_columns
+    )
+
+    # Deterministic identifier prevents duplicate
+    # error records when the same handler is retried.
+
+    error_key = (
+        f"{pipeline_run_id}|"
+        f"{batch_id}|"
+        f"{processing_stage}|"
+        f"{file_name}"
+    )
+
+    error_id = str(
+        uuid.uuid5(uuid.NAMESPACE_URL, error_key)
+    )
+
+    file_id = get_file_id()
+
+    error_values = {
+        ERROR_CONFIG["error_id"]: error_id,
+        ERROR_CONFIG["file_id"]: file_id,
+        ERROR_CONFIG["batch_id"]: batch_id or None,
+        ERROR_CONFIG["source_feed"]: client_name,
+        ERROR_CONFIG["stage"]: processing_stage,
+        ERROR_CONFIG["error_type"]: "PIPELINE_FAILURE",
+        ERROR_CONFIG["error_message"]: (
+            error_message or "Unknown processing error"
+        ),
+        ERROR_CONFIG["logged_at"]: current_timestamp,
+        ERROR_CONFIG["severity"]: "ERROR"
+    }
+
+    # Build the record using the actual target data types.
+
+    source_df = spark.range(1).select(
+        *[
+            F.lit(
+                error_values.get(field.name)
+            ).cast(
+                field.dataType
+            ).alias(field.name)
+
+            for field in error_schema.fields
+        ]
+    )
+
+    # Validate mandatory target fields.
+
+    for field in error_schema.fields:
+
+        if not field.nullable:
+
+            if source_df.filter(
+                F.col(field.name).isNull()
+            ).count() > 0:
+
+                raise ValueError(
+                    f"Mandatory error-log field missing: "
+                    f"{field.name}"
+                )
+
+    error_delta = DeltaTable.forName(
+        spark,
+        ERROR_TABLE
+    )
+
+    (
+        error_delta.alias("target")
+        .merge(
+            source_df.alias("source"),
+            F.col(
+                f"target.{ERROR_CONFIG['error_id']}"
+            ) == F.col(
+                f"source.{ERROR_CONFIG['error_id']}"
+            )
+        )
+        .whenNotMatchedInsertAll()
+        .execute()
+    )
+
+    print("Error log recorded successfully.")
+
+    return error_id
+
+
+###########################################################################
+
+
+result = {
+    "batch_id": batch_id,
+    "pipeline_run_id": pipeline_run_id,
+    "client_name": client_name,
+    "file_name": file_name,
+    "processing_stage": processing_stage,
+    "processing_status": processing_status,
+    "batch_updated": 0,
+    "file_updated": 0,
+    "error_id": None,
+    "logging_status": "PENDING"
+}
+
+operation_errors = []
+
+
+def execute_operation(operation_name, function):
+
+    try:
+
+        return function()
+
+    except Exception as exc:
+
+        operation_errors.append(
+            f"{operation_name}: {str(exc)}"
+        )
+
+        print(f"Operation failed: {operation_name}")
+
+        return None
+
+
+if processing_status in [
+    "FAILED",
+    "FINALIZATION_FAILED"
+]:
+
+    # Record the original error first.
+
+    result["error_id"] = execute_operation(
+        "Error logging",
+        insert_error_log
+    )
+
+    # Update control records independently.
+
+    if batch_id:
+
+        result["file_updated"] = execute_operation(
+            "File status update",
+            update_file_status
+        )
+
+        result["batch_updated"] = execute_operation(
+            "Batch status update",
+            update_batch_status
+        )
+
+
+elif processing_status == "SUCCESS":
+
+    # Finalize only after the Silver load
+    # and reconciliation have been verified.
+
+    result["file_updated"] = update_file_status()
+
+    result["batch_updated"] = update_batch_status()
+
+
+else:
+
+    result["file_updated"] = update_file_status()
+
+    result["batch_updated"] = update_batch_status()
+
+
+if operation_errors:
+
+    result["logging_status"] = "FAILED"
+
+    print(json.dumps(result, indent=4, default=str))
+
+    raise RuntimeError(
+        "Control update failed: "
+        + " | ".join(operation_errors)
+    )
+
+
+result["logging_status"] = "SUCCESS"
+
+print(json.dumps(result, indent=4, default=str))
+
+
+##########################################################################
+
+notebookutils.notebook.exit(
+    json.dumps(result, default=str)
+)
