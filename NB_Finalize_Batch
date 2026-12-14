@@ -1,0 +1,259 @@
+batch_id = ""
+pipeline_run_id = ""
+client_name = ""
+
+silver_load_status = ""
+
+####################################################
+
+import json
+import notebookutils
+
+from pyspark.sql import functions as F
+from delta.tables import DeltaTable
+
+LAKEHOUSE = "LH_EnterPrize_Claims_2"
+CS = f"{LAKEHOUSE}.Control"
+
+T_BATCH = f"{CS}.batch_run_control"
+T_FILE = f"{CS}.file_processing_control"
+T_RECON = f"{CS}.reconciliation_log"
+
+####################################################
+
+if not batch_id:
+    raise ValueError("batch_id is required")
+
+if not pipeline_run_id:
+    raise ValueError("pipeline_run_id is required")
+
+batch_rows = (
+    spark.table(T_BATCH)
+    .filter(
+        (F.col("batch_id") == batch_id) &
+        (F.col("pipeline_run_id") == pipeline_run_id)
+    )
+    .limit(2)
+    .collect()
+)
+
+if len(batch_rows) != 1:
+    raise RuntimeError(
+        f"Invalid batch control record: {batch_id}"
+    )
+
+batch_record = batch_rows[0].asDict()
+
+print("Batch ID:", batch_id)
+print("Current status:", batch_record["status"])
+
+
+###############################################################
+
+file_df = (
+    spark.table(T_FILE)
+    .filter(F.col("batch_id") == batch_id)
+)
+
+counts = {
+    row["status"]: row["count"]
+    for row in (
+        file_df.groupBy("status")
+        .count()
+        .collect()
+    )
+}
+
+files_loaded = counts.get("SUCCESS", 0)
+
+files_failed = counts.get("FAILED", 0)
+
+files_skipped = (
+    counts.get("SKIPPED_DUPLICATE", 0) +
+    counts.get("SKIPPED_IDENTICAL", 0)
+)
+
+files_seen = file_df.count()
+
+clients_processed = (
+    file_df.select("client_code")
+    .distinct()
+    .count()
+)
+
+print("Files seen:", files_seen)
+print("Files loaded:", files_loaded)
+print("Files failed:", files_failed)
+print("Files skipped:", files_skipped)
+
+
+##########################################################
+
+recon_df = (
+    spark.table(T_RECON)
+    .filter(
+        (F.col("batch_id") == batch_id) &
+        (F.col("stage") == "BRONZE")
+    )
+)
+
+successful_files = (
+    file_df
+    .filter(F.col("status") == "SUCCESS")
+    .select("file_id")
+    .distinct()
+)
+
+matched_files = (
+    recon_df
+    .filter(
+        (F.col("recon_status") == "MATCH") &
+        (F.col("source_row_count") ==
+         F.col("bronze_row_count"))
+    )
+    .select("file_id")
+    .distinct()
+)
+
+missing_recon = (
+    successful_files
+    .join(
+        matched_files,
+        on="file_id",
+        how="left_anti"
+    )
+    .count()
+)
+
+recon_mismatches = (
+    recon_df
+    .filter(
+        F.col("recon_status").isNull() |
+        (F.col("recon_status") != "MATCH")
+    )
+    .count()
+)
+
+reconciliation_passed = (
+    missing_recon == 0 and
+    recon_mismatches == 0
+)
+
+print("Missing reconciliation:", missing_recon)
+print("Reconciliation mismatches:", recon_mismatches)
+print("Reconciliation passed:", reconciliation_passed)
+
+################################################################
+
+final_status = "SUCCESS"
+error_message = None
+
+if files_failed > 0:
+
+    final_status = "FAILED"
+    error_message = "One or more source files failed"
+
+elif not reconciliation_passed:
+
+    final_status = "FAILED"
+    error_message = "Bronze reconciliation failed"
+
+elif files_loaded == 0 and files_skipped > 0:
+
+    final_status = "SUCCESS"
+
+elif files_loaded == 0:
+
+    final_status = "FAILED"
+    error_message = "No eligible files processed"
+
+elif silver_load_status.upper() != "SUCCESS":
+
+    final_status = "FAILED"
+    error_message = "Silver promotion not confirmed"
+
+print("Final status:", final_status)
+
+##########################################################################
+
+
+current_status = batch_record["status"]
+
+if current_status == "RUNNING":
+
+    DeltaTable.forName(spark, T_BATCH).update(
+
+        condition=(
+            (F.col("batch_id") == batch_id) &
+            (F.col("pipeline_run_id") == pipeline_run_id) &
+            (F.col("status") == "RUNNING")
+        ),
+
+        set={
+            "ended_at": F.current_timestamp(),
+
+            "status": F.lit(final_status),
+
+            "stage": F.lit("FINALIZE"),
+
+            "clients_processed": F.lit(
+                clients_processed
+            ).cast("int"),
+
+            "files_seen": F.lit(
+                files_seen
+            ).cast("int"),
+
+            "files_loaded": F.lit(
+                files_loaded
+            ).cast("int"),
+
+            "files_failed": F.lit(
+                files_failed
+            ).cast("int"),
+
+            "files_skipped": F.lit(
+                files_skipped
+            ).cast("int"),
+
+            "error_message": F.lit(
+                error_message
+            ).cast("string")
+        }
+    )
+
+elif current_status != final_status:
+
+    raise RuntimeError(
+        f"Cannot overwrite terminal batch status: "
+        f"{current_status}"
+    )
+
+print(f"Batch finalized: {batch_id}")
+
+#############################################################
+
+
+result = {
+    "batch_id": batch_id,
+    "pipeline_run_id": pipeline_run_id,
+    "status": final_status,
+    "files_seen": files_seen,
+    "files_loaded": files_loaded,
+    "files_failed": files_failed,
+    "files_skipped": files_skipped,
+    "reconciliation_passed": reconciliation_passed,
+    "silver_load_status": silver_load_status,
+    "error_message": error_message
+}
+
+print(json.dumps(result, indent=4))
+
+if final_status != "SUCCESS":
+    raise RuntimeError(
+        error_message or "Batch finalization failed"
+    )
+
+notebookutils.notebook.exit(
+    json.dumps(result)
+)
